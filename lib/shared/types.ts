@@ -124,6 +124,12 @@ export interface BuildOptions extends CommonOptions {
   outfile?: string
   /** Documentation: https://esbuild.github.io/api/#metafile */
   metafile?: boolean
+  /**
+   * Opt-in bounded, recoverable release strategy: atomic code/map pair
+   * publication, checkpoint journaling/restart recovery and sensitive-source
+   * redaction in external maps.
+   */
+  release?: ReleaseOptions
   /** Documentation: https://esbuild.github.io/api/#outdir */
   outdir?: string
   /** Documentation: https://esbuild.github.io/api/#outbase */
@@ -232,6 +238,8 @@ export interface BuildResult<ProvidedOptions extends BuildOptions = BuildOptions
   metafile: Metafile | (ProvidedOptions['metafile'] extends true ? never : undefined)
   /** Only when "mangleCache" is present */
   mangleCache: Record<string, string | false> | (ProvidedOptions['mangleCache'] extends Object ? never : undefined)
+  /** Only when the `release` option is present */
+  release?: ReleaseReport
 }
 
 export interface BuildFailure extends Error {
@@ -505,6 +513,113 @@ export interface Metafile {
       entryPoint?: string
       cssBundle?: string
     }
+  }
+  /** Additive section emitted when `release` is enabled. Existing fields are unchanged. */
+  release?: ReleaseMetafileSection
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Bounded, recoverable release strategy
+
+/**
+ * Deterministic sensitive-source policy for the release publication strategy.
+ * Matching sources have their `sourcesContent` entry redacted in external
+ * source maps; the `sources` array, mappings and line numbers are unchanged.
+ * Patterns are JavaScript/Go-compatible regular expression source strings (or
+ * RegExp objects, converted to their source).
+ */
+export interface ReleaseSensitiveOptions {
+  /** Matched against the source URL as it appears in the map `sources` array. */
+  pathPatterns?: (string | RegExp)[]
+  /** Matched against the original source contents. */
+  contentPatterns?: (string | RegExp)[]
+  /** Enable the built-in high-confidence credential patterns. */
+  builtinSecrets?: boolean
+  /** Replacement for sensitive `sourcesContent`: `'null'` (default) or `'marker'`. */
+  redaction?: 'null' | 'marker' | string
+  /** Text written when `redaction` is `'marker'` (defaults to `[REDACTED]`). */
+  marker?: string
+}
+
+/**
+ * Opt-in bounded, recoverable publication of external code/source-map pairs.
+ * When present, esbuild stages outputs next to their destinations, commits
+ * code/map pairs with atomic renames, records a checkpoint journal under
+ * `dir`, and reconciles interrupted generations on the next build.
+ */
+export interface ReleaseOptions {
+  /** Defaults to true when the `release` object is present. */
+  enabled?: boolean
+  /** Checkpoint/journal directory; defaults to `<outdir>/.esbuild-release`. */
+  dir?: string
+  /** Reconcile an interrupted publication at build start; defaults to true. */
+  resume?: boolean
+  /** Number of retained generation records; defaults to 1. */
+  keepGenerations?: number
+  /** Optional cap in bytes for the state directory (0 = no cap). */
+  maxStateBytes?: number
+  /** Sensitive-source classification and map redaction policy. */
+  sensitive?: ReleaseSensitiveOptions
+}
+
+export interface ReleasePairReport {
+  codePath: string
+  mapPath: string
+  state: string
+  codeHash?: string
+  mapHash?: string
+}
+
+export interface ReleaseFileReport {
+  path: string
+  role: string
+  hash?: string
+  skipped: boolean
+  bytes: number
+}
+
+export interface ReleaseRecoveryReport {
+  checkpointLoaded: boolean
+  reconciledGenerations: string[]
+  completedUnits: number
+  abandonedGenerations: string[]
+  removedTempFiles: number
+}
+
+/** Structured publication report returned on `BuildResult.release`. */
+export interface ReleaseReport {
+  strategy: string
+  stateDir: string
+  generation?: string
+  publishedFiles: number
+  skippedFiles: number
+  deletedFiles: number
+  bytesPublished: number
+  durationMillis: number
+  canceled: boolean
+  pairs: ReleasePairReport[]
+  files: ReleaseFileReport[]
+  recovery?: ReleaseRecoveryReport
+}
+
+/** The additive `release` object embedded in the metafile JSON. */
+export interface ReleaseMetafileSection {
+  strategy: string
+  pairs: { code: string; map: string }[]
+  sensitive?: {
+    enabled: boolean
+    builtinSecrets: boolean
+    redaction: string
+    totalSources: number
+    sensitiveCount: number
+    pathPatterns?: string[]
+    contentPatterns?: string[]
+    sources: {
+      output: string
+      source: string
+      reasons: string[]
+      action: string
+    }[]
   }
 }
 

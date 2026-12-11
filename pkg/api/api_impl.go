@@ -1335,6 +1335,7 @@ func validateBuildOptions(
 		CSSBanner:             bannerCSS,
 		CSSFooter:             footerCSS,
 		PreserveSymlinks:      buildOpts.PreserveSymlinks,
+		Release:               validateReleaseOptions(log, buildOpts.Release),
 	}
 	validateKeepNames(log, &options)
 	if buildOpts.Conditions != nil {
@@ -1582,47 +1583,55 @@ func rebuildImpl(args rebuildArgs, oldHashes map[string]string) (rebuildState, m
 			// for why: https://github.com/evanw/esbuild/issues/3643
 			shouldWriteFiles := !log.HasErrors()
 
-			// Process all file operations in parallel
-			waitGroup := sync.WaitGroup{}
-			waitGroup.Add(len(results) + len(toDelete))
-			for _, result := range results {
-				go func(result graph.OutputFile) {
-					defer waitGroup.Done()
-					if !shouldWriteFiles {
-						return
-					}
-					fs.BeforeFileOpen()
-					defer fs.AfterFileClose()
-					if oldHash, ok := oldHashes[result.AbsPath]; ok && oldHash == newHashes[result.AbsPath] {
-						if contents, err := ioutil.ReadFile(result.AbsPath); err == nil && bytes.Equal(contents, result.Contents) {
-							// Skip writing out files that haven't changed since last time
+			if args.options.Release != nil && args.options.Release.Enabled {
+				// Bounded, recoverable publication: staged atomic pair commits
+				// with checkpoint journaling and restart reconciliation.
+				if shouldWriteFiles {
+					result.Release = publishReleaseOutputs(args, results, newHashes, oldHashes, log, realFS)
+				}
+			} else {
+				// Process all file operations in parallel
+				waitGroup := sync.WaitGroup{}
+				waitGroup.Add(len(results) + len(toDelete))
+				for _, result := range results {
+					go func(result graph.OutputFile) {
+						defer waitGroup.Done()
+						if !shouldWriteFiles {
 							return
 						}
-					}
-					if err := fs.MkdirAll(realFS, realFS.Dir(result.AbsPath), 0755); err != nil {
-						log.AddError(nil, logger.Range{}, fmt.Sprintf(
-							"Failed to create output directory: %s", err.Error()))
-					} else {
-						var mode os.FileMode = 0666
-						if result.IsExecutable {
-							mode = 0777
+						fs.BeforeFileOpen()
+						defer fs.AfterFileClose()
+						if oldHash, ok := oldHashes[result.AbsPath]; ok && oldHash == newHashes[result.AbsPath] {
+							if contents, err := ioutil.ReadFile(result.AbsPath); err == nil && bytes.Equal(contents, result.Contents) {
+								// Skip writing out files that haven't changed since last time
+								return
+							}
 						}
-						if err := ioutil.WriteFile(result.AbsPath, result.Contents, mode); err != nil {
+						if err := fs.MkdirAll(realFS, realFS.Dir(result.AbsPath), 0755); err != nil {
 							log.AddError(nil, logger.Range{}, fmt.Sprintf(
-								"Failed to write to output file: %s", err.Error()))
+								"Failed to create output directory: %s", err.Error()))
+						} else {
+							var mode os.FileMode = 0666
+							if result.IsExecutable {
+								mode = 0777
+							}
+							if err := ioutil.WriteFile(result.AbsPath, result.Contents, mode); err != nil {
+								log.AddError(nil, logger.Range{}, fmt.Sprintf(
+									"Failed to write to output file: %s", err.Error()))
+							}
 						}
-					}
-				}(result)
+					}(result)
+				}
+				for _, absPath := range toDelete {
+					go func(absPath string) {
+						defer waitGroup.Done()
+						fs.BeforeFileOpen()
+						defer fs.AfterFileClose()
+						os.Remove(absPath)
+					}(absPath)
+				}
+				waitGroup.Wait()
 			}
-			for _, absPath := range toDelete {
-				go func(absPath string) {
-					defer waitGroup.Done()
-					fs.BeforeFileOpen()
-					defer fs.AfterFileClose()
-					os.Remove(absPath)
-				}(absPath)
-			}
-			waitGroup.Wait()
 		}
 		timer.End("Write output files")
 	}

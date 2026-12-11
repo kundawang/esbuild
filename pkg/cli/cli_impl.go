@@ -54,6 +54,27 @@ type parseOptionsExtras struct {
 	watchDelay  int
 	metafile    *string
 	mangleCache *string
+
+	// releaseRecover is set by the standalone "--release-recover" CLI action,
+	// which reconciles a interrupted release journal without running a build.
+	releaseRecover bool
+}
+
+// releaseOptions lazily allocates the ReleaseOptions object for CLI flags.
+func releaseOptions(buildOpts *api.BuildOptions) *api.ReleaseOptions {
+	if buildOpts.Release == nil {
+		buildOpts.Release = &api.ReleaseOptions{Enabled: true}
+	}
+	return buildOpts.Release
+}
+
+// sensitiveOptions lazily allocates the nested SensitiveOptions object.
+func sensitiveOptions(buildOpts *api.BuildOptions) *api.SensitiveOptions {
+	rel := releaseOptions(buildOpts)
+	if rel.Sensitive == nil {
+		rel.Sensitive = &api.SensitiveOptions{}
+	}
+	return rel.Sensitive
 }
 
 func isBoolFlag(arg string, flag string) bool {
@@ -393,6 +414,69 @@ func parseOptionsImpl(
 			} else {
 				transformOpts.Sourcefile = arg[len("--sourcefile="):]
 			}
+
+		// Bounded, recoverable atomic code/map publication.
+		case isBoolFlag(arg, "--release") && buildOpts != nil:
+			if value, err := parseBoolFlag(arg, true); err != nil {
+				return parseOptionsExtras{}, err
+			} else {
+				rel := releaseOptions(buildOpts)
+				rel.Enabled = value
+			}
+
+		case strings.HasPrefix(arg, "--release-dir=") && buildOpts != nil:
+			releaseOptions(buildOpts).Dir = arg[len("--release-dir="):]
+
+		case isBoolFlag(arg, "--release-resume") && buildOpts != nil:
+			if value, err := parseBoolFlag(arg, true); err != nil {
+				return parseOptionsExtras{}, err
+			} else {
+				releaseOptions(buildOpts).Resume = &value
+			}
+
+		case strings.HasPrefix(arg, "--release-keep-generations=") && buildOpts != nil:
+			value := arg[len("--release-keep-generations="):]
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 {
+				return parseOptionsExtras{}, cli_helpers.MakeErrorWithNote(
+					fmt.Sprintf("Invalid value %q in %q", value, arg),
+					"The release generation retention must be a non-negative integer.")
+			}
+			releaseOptions(buildOpts).KeepGenerations = n
+
+		case strings.HasPrefix(arg, "--release-max-state-bytes=") && buildOpts != nil:
+			value := arg[len("--release-max-state-bytes="):]
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n < 0 {
+				return parseOptionsExtras{}, cli_helpers.MakeErrorWithNote(
+					fmt.Sprintf("Invalid value %q in %q", value, arg),
+					"The release state byte cap must be a non-negative integer.")
+			}
+			releaseOptions(buildOpts).MaxStateBytes = n
+
+		case strings.HasPrefix(arg, "--sensitive-path=") && buildOpts != nil:
+			sensitiveOptions(buildOpts).PathPatterns = append(
+				sensitiveOptions(buildOpts).PathPatterns, arg[len("--sensitive-path="):])
+
+		case strings.HasPrefix(arg, "--sensitive-content=") && buildOpts != nil:
+			sensitiveOptions(buildOpts).ContentPatterns = append(
+				sensitiveOptions(buildOpts).ContentPatterns, arg[len("--sensitive-content="):])
+
+		case isBoolFlag(arg, "--sensitive-builtin-secrets") && buildOpts != nil:
+			if value, err := parseBoolFlag(arg, true); err != nil {
+				return parseOptionsExtras{}, err
+			} else {
+				sensitiveOptions(buildOpts).BuiltinSecrets = value
+			}
+
+		case strings.HasPrefix(arg, "--sensitive-redaction=") && buildOpts != nil:
+			sensitiveOptions(buildOpts).Redaction = arg[len("--sensitive-redaction="):]
+
+		case strings.HasPrefix(arg, "--sensitive-marker=") && buildOpts != nil:
+			sensitiveOptions(buildOpts).Marker = arg[len("--sensitive-marker="):]
+
+		case arg == "--release-recover" && buildOpts != nil:
+			extras.releaseRecover = true
 
 		case strings.HasPrefix(arg, "--resolve-extensions=") && buildOpts != nil:
 			buildOpts.ResolveExtensions = splitWithEmptyCheck(arg[len("--resolve-extensions="):], ",")
@@ -1196,6 +1280,12 @@ func addAnalyzePlugin(buildOptions *api.BuildOptions, analyze analyzeMode, osArg
 }
 
 func runImpl(osArgs []string, plugins []api.Plugin) int {
+	// Standalone restart/recovery action: reconcile a interrupted release
+	// journal without running a build.
+	if releaseRecoverRequested(osArgs) {
+		return runReleaseRecover(osArgs)
+	}
+
 	// Special-case running a server
 	for _, arg := range osArgs {
 		if arg == "--serve" ||

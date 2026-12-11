@@ -35,6 +35,7 @@ import (
 	"github.com/evanw/esbuild/internal/js_lexer"
 	"github.com/evanw/esbuild/internal/js_printer"
 	"github.com/evanw/esbuild/internal/logger"
+	"github.com/evanw/esbuild/internal/release"
 	"github.com/evanw/esbuild/internal/renamer"
 	"github.com/evanw/esbuild/internal/resolver"
 	"github.com/evanw/esbuild/internal/runtime"
@@ -115,6 +116,11 @@ type chunkInfo struct {
 	// Other fields relating to the output file for this chunk
 	jsonMetadataChunkCallback func(finalOutputSize int) helpers.Joiner
 	outputSourceMap           sourcemap.SourceMapPieces
+
+	// sensitiveSources holds the per-source sensitivity decisions for the
+	// external source map generated for this chunk. It is empty unless the
+	// release sensitive-source policy is enabled.
+	sensitiveSources []graph.SensitiveSource
 
 	// When this chunk is initially generated in isolation, the output pieces
 	// will contain slices of the output with the unique keys of other chunks
@@ -750,7 +756,8 @@ func (c *linkerContext) generateChunksInParallel(additionalFiles []graph.OutputF
 						JSONMetadataChunk: fmt.Sprintf(
 							c.options.MetafileFormat.MaybeRemoveWhitespace("{\n      \"imports\": [],\n      \"exports\": [],\n      \"inputs\": {},\n      \"bytes\": %d\n    }"),
 							len(outputSourceMap)),
-						CanBeMerged: true,
+						CanBeMerged:      true,
+						SensitiveSources: chunk.sensitiveSources,
 					})
 				}
 			}
@@ -5957,7 +5964,7 @@ func (c *linkerContext) generateChunkJS(chunkIndex int, chunkWaitGroup *sync.Wai
 	if c.options.SourceMap != config.SourceMapNone {
 		timer.Begin("Generate source map")
 		canHaveShifts := chunk.intermediateOutput.pieces != nil
-		chunk.outputSourceMap = c.generateSourceMapForChunk(compileResultsForSourceMap, chunkAbsDir, dataForSourceMaps, canHaveShifts)
+		chunk.outputSourceMap, chunk.sensitiveSources = c.generateSourceMapForChunk(compileResultsForSourceMap, chunkAbsDir, dataForSourceMaps, canHaveShifts)
 		timer.End("Generate source map")
 	}
 
@@ -6435,7 +6442,7 @@ func (c *linkerContext) generateChunkCSS(chunkIndex int, chunkWaitGroup *sync.Wa
 	if c.options.SourceMap != config.SourceMapNone {
 		timer.Begin("Generate source map")
 		canHaveShifts := chunk.intermediateOutput.pieces != nil
-		chunk.outputSourceMap = c.generateSourceMapForChunk(compileResultsForSourceMap, chunkAbsDir, dataForSourceMaps, canHaveShifts)
+		chunk.outputSourceMap, chunk.sensitiveSources = c.generateSourceMapForChunk(compileResultsForSourceMap, chunkAbsDir, dataForSourceMaps, canHaveShifts)
 		timer.End("Generate source map")
 	}
 
@@ -7003,7 +7010,7 @@ func (c *linkerContext) generateSourceMapForChunk(
 	chunkAbsDir string,
 	dataForSourceMaps []bundler.DataForSourceMap,
 	canHaveShifts bool,
-) (pieces sourcemap.SourceMapPieces) {
+) (pieces sourcemap.SourceMapPieces, sensitiveReports []graph.SensitiveSource) {
 	j := helpers.Joiner{}
 	j.AddString("{\n  \"version\": 3")
 
@@ -7014,9 +7021,17 @@ func (c *linkerContext) generateSourceMapForChunk(
 	type item struct {
 		source         string
 		quotedContents []byte
+		// rawContents is the original source text used for deterministic
+		// sensitive-content classification. It is not serialized.
+		rawContents string
 	}
 	items := make([]item, 0, len(results))
 	nextSourcesIndex := 0
+	releasePolicy := c.options.Release
+	var sensitivePolicy *config.SensitiveConfig
+	if releasePolicy != nil && releasePolicy.Enabled {
+		sensitivePolicy = releasePolicy.Sensitive
+	}
 	for _, result := range results {
 		if result.isNullEntry {
 			continue
@@ -7072,6 +7087,7 @@ func (c *linkerContext) generateSourceMapForChunk(
 			items = append(items, item{
 				source:         source,
 				quotedContents: quotedContents,
+				rawContents:    file.InputFile.Source.Contents,
 			})
 			nextSourcesIndex++
 			continue
@@ -7084,9 +7100,19 @@ func (c *linkerContext) generateSourceMapForChunk(
 			if !c.options.ExcludeSourcesContent {
 				quotedContents = dataForSourceMaps[result.sourceIndex].QuotedContents[i]
 			}
+			rawContents := ""
+			if i < len(sm.SourcesContent) {
+				sc := sm.SourcesContent[i]
+				if sc.Value != nil {
+					rawContents = helpers.UTF16ToString(sc.Value)
+				} else {
+					rawContents = sc.Quoted
+				}
+			}
 			items = append(items, item{
 				source:         source,
 				quotedContents: quotedContents,
+				rawContents:    rawContents,
 			})
 		}
 		nextSourcesIndex += len(sm.Sources)
@@ -7094,7 +7120,8 @@ func (c *linkerContext) generateSourceMapForChunk(
 
 	// Write the sources
 	j.AddString(",\n  \"sources\": [")
-	for i, item := range items {
+	for i := range items {
+		item := &items[i]
 		if i != 0 {
 			j.AddString(", ")
 		}
@@ -7116,6 +7143,28 @@ func (c *linkerContext) generateSourceMapForChunk(
 		j.AddBytes(helpers.QuoteForJSON(item.source, c.options.ASCIIOnly))
 	}
 	j.AddString("]")
+
+	// Apply the deterministic sensitive-source policy after the source URLs
+	// have been relativized so path rules match exactly what readers see in
+	// the map. Only sourcesContent entries are replaced; the "sources" array,
+	// mappings and line numbers are untouched, so the map coordinates stay
+	// identical to an unfiltered cold build.
+	if sensitivePolicy != nil {
+		sensitiveReports = make([]graph.SensitiveSource, 0, len(items))
+		for i := range items {
+			decision := release.Classify(sensitivePolicy, items[i].source, items[i].rawContents)
+			report := decision.ToGraphReport()
+			switch {
+			case decision.Sensitive && !c.options.ExcludeSourcesContent:
+				items[i].quotedContents = release.RedactedQuotedContents(
+					sensitivePolicy, c.options.ASCIIOnly)
+			case decision.Sensitive && c.options.ExcludeSourcesContent:
+				// No sourcesContent is emitted at all in this mode.
+				report.Action = "none"
+			}
+			sensitiveReports = append(sensitiveReports, report)
+		}
+	}
 
 	if c.options.SourceRoot != "" {
 		j.AddString(",\n  \"sourceRoot\": ")

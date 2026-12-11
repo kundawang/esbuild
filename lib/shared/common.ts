@@ -234,6 +234,66 @@ function pushCommonFlags(flags: string[], options: CommonOptions, keys: OptionKe
   if (keepNames) flags.push(`--keep-names`)
 }
 
+function releasePatternToFlagValue(value: string | RegExp, what: string): string {
+  if (value instanceof RegExp) return jsRegExpToGoRegExp(value)
+  return validateStringValue(value, what)
+}
+
+function pushReleaseFlags(flags: string[], release: types.ReleaseOptions): void {
+  // The presence of the "release" object is the opt-in; enabled: false is the
+  // only way to emit an explicit off switch (the Go conversion otherwise
+  // treats a non-nil ReleaseOptions as enabled).
+  if (release.enabled === false) {
+    flags.push('--release=false')
+    return
+  }
+  flags.push('--release')
+  if (release.dir !== undefined) flags.push(`--release-dir=${validateStringValue(release.dir, 'release.dir')}`)
+  if (release.resume !== undefined) {
+    if (typeof release.resume !== 'boolean') throw new Error('"release.resume" must be a boolean')
+    flags.push(`--release-resume=${release.resume}`)
+  }
+  if (release.keepGenerations !== undefined) {
+    if (mustBeInteger(release.keepGenerations) !== null) throw new Error('"release.keepGenerations" must be an integer')
+    flags.push(`--release-keep-generations=${release.keepGenerations}`)
+  }
+  if (release.maxStateBytes !== undefined) {
+    if (mustBeInteger(release.maxStateBytes) !== null || release.maxStateBytes < 0) {
+      throw new Error('"release.maxStateBytes" must be a non-negative integer')
+    }
+    flags.push(`--release-max-state-bytes=${release.maxStateBytes}`)
+  }
+  let sensitive = release.sensitive
+  if (sensitive) {
+    if (sensitive.builtinSecrets !== undefined) {
+      if (typeof sensitive.builtinSecrets !== 'boolean') throw new Error('"release.sensitive.builtinSecrets" must be a boolean')
+      flags.push(`--sensitive-builtin-secrets=${sensitive.builtinSecrets}`)
+    }
+    if (sensitive.redaction !== undefined) {
+      flags.push(`--sensitive-redaction=${validateStringValue(sensitive.redaction, 'release.sensitive.redaction')}`)
+    }
+    if (sensitive.marker !== undefined) {
+      flags.push(`--sensitive-marker=${validateStringValue(sensitive.marker, 'release.sensitive.marker')}`)
+    }
+    if (sensitive.pathPatterns) {
+      if (!Array.isArray(sensitive.pathPatterns) || sensitive.pathPatterns.some(p => typeof p !== 'string' && !(p instanceof RegExp))) {
+        throw new Error('"release.sensitive.pathPatterns" must be an array of strings or RegExp objects')
+      }
+      for (const pattern of sensitive.pathPatterns) {
+        flags.push(`--sensitive-path=${releasePatternToFlagValue(pattern, 'release.sensitive.pathPatterns')}`)
+      }
+    }
+    if (sensitive.contentPatterns) {
+      if (!Array.isArray(sensitive.contentPatterns) || sensitive.contentPatterns.some(p => typeof p !== 'string' && !(p instanceof RegExp))) {
+        throw new Error('"release.sensitive.contentPatterns" must be an array of strings or RegExp objects')
+      }
+      for (const pattern of sensitive.contentPatterns) {
+        flags.push(`--sensitive-content=${releasePatternToFlagValue(pattern, 'release.sensitive.contentPatterns')}`)
+      }
+    }
+  }
+}
+
 function flagsForBuildOptions(
   callName: string,
   options: types.BuildOptions,
@@ -263,6 +323,7 @@ function flagsForBuildOptions(
   let splitting = getFlag(options, keys, 'splitting', mustBeBoolean)
   let preserveSymlinks = getFlag(options, keys, 'preserveSymlinks', mustBeBoolean)
   let metafile = getFlag(options, keys, 'metafile', mustBeBoolean)
+  let release = getFlag(options, keys, 'release', mustBeObject)
   let outfile = getFlag(options, keys, 'outfile', mustBeString)
   let outdir = getFlag(options, keys, 'outdir', mustBeString)
   let outbase = getFlag(options, keys, 'outbase', mustBeString)
@@ -298,6 +359,7 @@ function flagsForBuildOptions(
   if (splitting) flags.push('--splitting')
   if (preserveSymlinks) flags.push('--preserve-symlinks')
   if (metafile) flags.push(`--metafile`)
+  if (release) pushReleaseFlags(flags, release)
   if (outfile) flags.push(`--outfile=${outfile}`)
   if (outdir) flags.push(`--outdir=${outdir}`)
   if (outbase) flags.push(`--outbase=${outbase}`)
@@ -959,6 +1021,7 @@ function buildOrContextImpl(
       if (response!.outputFiles) result.outputFiles = response!.outputFiles.map(convertOutputFiles)
       if (response!.metafile && response!.metafile.length) result.metafile = parseJSON(response!.metafile)
       if (response!.mangleCache) result.mangleCache = response!.mangleCache
+      if (response!.release) result.release = response!.release
       if (response!.writeToStdout !== void 0) console.log(protocol.decodeUTF8(response!.writeToStdout).replace(/\n$/, ''))
       runOnEndCallbacks(result, (onEndErrors, onEndWarnings) => {
         if (originalErrors.length > 0 || onEndErrors.length > 0) {

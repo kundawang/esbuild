@@ -34,6 +34,7 @@ import (
 	"github.com/evanw/esbuild/internal/js_lexer"
 	"github.com/evanw/esbuild/internal/js_parser"
 	"github.com/evanw/esbuild/internal/logger"
+	"github.com/evanw/esbuild/internal/release"
 	"github.com/evanw/esbuild/internal/resolver"
 	"github.com/evanw/esbuild/internal/runtime"
 	"github.com/evanw/esbuild/internal/sourcemap"
@@ -3364,7 +3365,24 @@ func (b *Bundle) generateMetadataJSON(results []graph.OutputFile, allReachableFi
 		}
 	}
 
-	sb.WriteString(options.MetafileFormat.MaybeRemoveWhitespace("\n  }\n}"))
+	sb.WriteString(options.MetafileFormat.MaybeRemoveWhitespace("\n  }"))
+
+	// Add the additive, deterministic "release" section when the bounded
+	// publication strategy is enabled. Existing "inputs"/"outputs" content is
+	// serialized exactly as before.
+	if options.Release != nil && options.Release.Enabled {
+		prettyOutputPath := func(absPath string) string {
+			prettyPaths := resolver.MakePrettyPaths(b.fs, logger.Path{Text: absPath, Namespace: "file"})
+			return prettyPaths.Select(options.MetafilePathStyle)
+		}
+		fragment := release.MetafileFragment(
+			options.Release, results, prettyOutputPath,
+			options.ASCIIOnly, options.MetafileFormat == config.MinifiedMetafile)
+		sb.WriteString(options.MetafileFormat.MaybeRemoveWhitespace(",\n  \"release\": "))
+		sb.WriteString(fragment)
+	}
+
+	sb.WriteString(options.MetafileFormat.MaybeRemoveWhitespace("\n}"))
 	sb.WriteByte('\n')
 	return sb.String()
 }

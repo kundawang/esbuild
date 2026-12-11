@@ -54,6 +54,7 @@ export interface BuildResponse {
   metafile?: Uint8Array
   mangleCache?: Record<string, string | false>
   writeToStdout?: Uint8Array
+  release?: types.ReleaseReport
 }
 
 export interface OnEndRequest extends BuildResponse {

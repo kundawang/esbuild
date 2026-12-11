@@ -671,6 +671,9 @@ func (service *serviceType) handleBuildRequest(id uint32, request map[string]int
 		if options.MangleCache != nil {
 			response["mangleCache"] = result.MangleCache
 		}
+		if result.Release != nil {
+			response["release"] = releaseReportToProtocol(result.Release)
+		}
 		if writeToStdout && len(result.OutputFiles) == 1 {
 			response["writeToStdout"] = result.OutputFiles[0].Contents
 		}
@@ -1318,6 +1321,67 @@ func encodeOutputFiles(outputFiles []api.OutputFile) []interface{} {
 		}
 	}
 	return values
+}
+
+// releaseReportToProtocol converts the release report DTO into the limited
+// packet value type (maps/slices/strings/ints/bools). int64 counters are
+// narrowed to int; the protocol only carries 32-bit integers.
+func releaseReportToProtocol(report *api.ReleaseReport) map[string]interface{} {
+	if report == nil {
+		return nil
+	}
+	pairs := make([]interface{}, 0, len(report.Pairs))
+	for _, p := range report.Pairs {
+		pairs = append(pairs, map[string]interface{}{
+			"codePath": p.CodePath,
+			"mapPath":  p.MapPath,
+			"state":    p.State,
+			"codeHash": p.CodeHash,
+			"mapHash":  p.MapHash,
+		})
+	}
+	files := make([]interface{}, 0, len(report.Files))
+	for _, f := range report.Files {
+		files = append(files, map[string]interface{}{
+			"path":    f.Path,
+			"role":    f.Role,
+			"hash":    f.Hash,
+			"skipped": f.Skipped,
+			"bytes":   f.Bytes,
+		})
+	}
+	out := map[string]interface{}{
+		"strategy":       report.Strategy,
+		"stateDir":       report.StateDir,
+		"generation":     report.Generation,
+		"publishedFiles": report.PublishedFiles,
+		"skippedFiles":   report.SkippedFiles,
+		"deletedFiles":   report.DeletedFiles,
+		"bytesPublished": int(report.BytesPublished),
+		"durationMillis": int(report.DurationMillis),
+		"canceled":       report.Canceled,
+		"pairs":          pairs,
+		"files":          files,
+	}
+	if report.Recovery != nil {
+		rec := report.Recovery
+		out["recovery"] = map[string]interface{}{
+			"checkpointLoaded":      rec.CheckpointLoaded,
+			"reconciledGenerations": stringSliceToInterface(rec.ReconciledGenerations),
+			"completedUnits":        rec.CompletedUnits,
+			"abandonedGenerations":  stringSliceToInterface(rec.AbandonedGenerations),
+			"removedTempFiles":      rec.RemovedTempFiles,
+		}
+	}
+	return out
+}
+
+func stringSliceToInterface(values []string) []interface{} {
+	out := make([]interface{}, len(values))
+	for i, v := range values {
+		out[i] = v
+	}
+	return out
 }
 
 func encodeLocation(loc *api.Location) interface{} {

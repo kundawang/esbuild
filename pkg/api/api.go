@@ -285,6 +285,113 @@ const (
 ////////////////////////////////////////////////////////////////////////////////
 // Build API
 
+// ReleaseOptions configures the bounded, recoverable publication strategy for
+// external source maps. It is opt-in: a nil Release value keeps esbuild's
+// historical direct-to-destination write behavior.
+//
+// When enabled, each code file and its external ".map" are staged in the same
+// directory as the destination, committed through atomic renames as a pair, and
+// tracked in a small checkpoint journal under the state directory. Cancellation,
+// plugin failure or process restart can never leave a published half-pair: the
+// next release build (or RecoverRelease) reconciles the journal and completes or
+// abandons the interrupted generation before publishing a new one.
+type ReleaseOptions struct {
+	// Enabled turns the strategy on. It defaults to true when the Release object
+	// is provided through the JavaScript API; the CLI --release flag sets it.
+	Enabled bool
+
+	// Dir is the checkpoint/journal directory. Relative paths are resolved
+	// against AbsWorkingDir. When empty it defaults to "<outdir>/.esbuild-release"
+	// (or "<outfile-dir>/.esbuild-release").
+	Dir string
+
+	// Resume enables journal reconciliation and checkpoint reuse at the start
+	// of a release build. It defaults to true; pass a pointer to false to opt
+	// out (not currently exposed by the JavaScript API).
+	Resume *bool
+
+	// KeepGenerations bounds the number of retained generation records. Zero
+	// defaults to one.
+	KeepGenerations int
+
+	// MaxStateBytes optionally bounds the total size of the state directory.
+	// Zero means no byte cap (the lifecycle already keeps the state small).
+	MaxStateBytes int64
+
+	// Sensitive configures deterministic sensitive-source detection. Sources
+	// that match are stripped from "sourcesContent" in external maps (replaced
+	// with null or a marker) while their "sources" entries, mappings and line
+	// numbers remain byte-for-byte identical.
+	Sensitive *SensitiveOptions
+}
+
+// SensitiveOptions is the declarative sensitive-source policy. Patterns are
+// Go regular expressions (the same syntax accepted by the CLI flags).
+type SensitiveOptions struct {
+	// PathPatterns match the source URL as it appears in the map "sources"
+	// array (for example `secret/` or `^virtual:private-`).
+	PathPatterns []string
+
+	// ContentPatterns match against the original source contents.
+	ContentPatterns []string
+
+	// BuiltinSecrets enables high-confidence built-in credential patterns
+	// (cloud access keys, GitHub/Slack/Stripe tokens, Google API keys and
+	// secret-assignment literals).
+	BuiltinSecrets bool
+
+	// Redaction selects the sourcesContent replacement: "null" (default) or
+	// "marker" to write Marker as a JSON string.
+	Redaction string
+
+	// Marker is the replacement text used when Redaction is "marker".
+	Marker string
+}
+
+// ReleasePairReport describes one committed code/map pair.
+type ReleasePairReport struct {
+	CodePath string `json:"codePath"`
+	MapPath  string `json:"mapPath"`
+	State    string `json:"state"`
+	CodeHash string `json:"codeHash,omitempty"`
+	MapHash  string `json:"mapHash,omitempty"`
+}
+
+// ReleaseFileReport describes one output file handled by the release manager.
+type ReleaseFileReport struct {
+	Path    string `json:"path"`
+	Role    string `json:"role"`
+	Hash    string `json:"hash,omitempty"`
+	Skipped bool   `json:"skipped"`
+	Bytes   int    `json:"bytes"`
+}
+
+// ReleaseRecoveryReport summarizes journal reconciliation.
+type ReleaseRecoveryReport struct {
+	CheckpointLoaded      bool     `json:"checkpointLoaded"`
+	ReconciledGenerations []string `json:"reconciledGenerations"`
+	CompletedUnits        int      `json:"completedUnits"`
+	AbandonedGenerations  []string `json:"abandonedGenerations"`
+	RemovedTempFiles      int      `json:"removedTempFiles"`
+}
+
+// ReleaseReport is returned on BuildResult.Release for release-enabled builds
+// and by RecoverRelease.
+type ReleaseReport struct {
+	Strategy       string                 `json:"strategy"`
+	StateDir       string                 `json:"stateDir"`
+	Generation     string                 `json:"generation,omitempty"`
+	PublishedFiles int                    `json:"publishedFiles"`
+	SkippedFiles   int                    `json:"skippedFiles"`
+	DeletedFiles   int                    `json:"deletedFiles"`
+	BytesPublished int64                  `json:"bytesPublished"`
+	DurationMillis int64                  `json:"durationMillis"`
+	Canceled       bool                   `json:"canceled"`
+	Pairs          []ReleasePairReport    `json:"pairs"`
+	Files          []ReleaseFileReport    `json:"files"`
+	Recovery       *ReleaseRecoveryReport `json:"recovery,omitempty"`
+}
+
 type BuildOptions struct {
 	Color       StderrColor         // Documentation: https://esbuild.github.io/api/#color
 	LogLevel    LogLevel            // Documentation: https://esbuild.github.io/api/#log-level
@@ -365,6 +472,10 @@ type BuildOptions struct {
 	Write          bool          // Documentation: https://esbuild.github.io/api/#write
 	AllowOverwrite bool          // Documentation: https://esbuild.github.io/api/#allow-overwrite
 	Plugins        []Plugin      // Documentation: https://esbuild.github.io/plugins/
+
+	// Release opts into the bounded, recoverable atomic code/map publication
+	// strategy. Nil uses the classic direct write path.
+	Release *ReleaseOptions
 }
 
 type EntryPoint struct {
@@ -386,6 +497,10 @@ type BuildResult struct {
 	OutputFiles []OutputFile
 	Metafile    string
 	MangleCache map[string]interface{}
+
+	// Release is populated for release-enabled builds with the atomic pair
+	// publication and checkpoint recovery report. It is nil otherwise.
+	Release *ReleaseReport
 }
 
 type OutputFile struct {

@@ -44,6 +44,31 @@ type OutputFile struct {
 	Contents     []byte
 	IsExecutable bool
 	CanBeMerged  bool
+
+	// SensitiveSources carries the deterministic sensitivity decisions made
+	// while generating an external source map. It is only populated for map
+	// output files when the release sensitive-source policy is enabled, and is
+	// used to render the additive "release" section of the metafile. It never
+	// affects the mappings or line numbers.
+	SensitiveSources []SensitiveSource
+}
+
+// SensitiveSource is one entry in a source map's "sources" array together with
+// the release policy's classification of that source.
+type SensitiveSource struct {
+	// Source is the exact URL string written into the map's "sources" array.
+	Source string
+
+	// Sensitive is true when at least one policy rule matched.
+	Sensitive bool
+
+	// Reasons are stable, machine-readable rule identifiers (for example
+	// "content:builtin:aws-access-key" or "path:pattern:0").
+	Reasons []string
+
+	// Action is the sourcesContent treatment applied: "none",
+	// "sources-content-null" or "sources-content-marker".
+	Action string
 }
 
 type SideEffects struct {

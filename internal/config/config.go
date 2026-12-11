@@ -397,6 +397,86 @@ func (flag *CancelFlag) DidCancel() bool {
 	return flag != nil && atomic.LoadUint32(&flag.uint32) != 0
 }
 
+// ReleaseConfig configures the bounded, recoverable publication strategy for
+// external code/source-map pairs. It is opt-in: when Release is nil the build
+// uses esbuild's historical direct-to-destination file writes and emits no
+// release-specific metadata.
+type ReleaseConfig struct {
+	// Enabled turns on staged, journaled, pair-atomic publication and checkpoint
+	// recovery. The presence of a non-nil Release value from the public API
+	// already means the user opted in; Enabled is kept explicit for the CLI flag.
+	Enabled bool
+
+	// StateDir is the absolute directory used for the checkpoint journal,
+	// generation plans and the cross-process lock. When empty it defaults to
+	// "<output-dir>/.esbuild-release" (or "<outfile-dir>/.esbuild-release").
+	StateDir string
+
+	// Resume controls whether a interrupted publication is reconciled and the
+	// last committed checkpoint is reused when a release-enabled build starts.
+	// It defaults to true.
+	Resume bool
+
+	// KeepGenerations is the number of completed generation records retained
+	// for diagnostics/rollback. The publication protocol only needs the latest
+	// checkpoint, so the manager always prunes aggressively and this is mostly
+	// a safety valve. Zero means the default of 1.
+	KeepGenerations int
+
+	// MaxStateBytes bounds the total size of the release state directory. Zero
+	// means no explicit byte cap; the normal lifecycle already removes every
+	// generation directory once its checkpoint is committed.
+	MaxStateBytes int64
+
+	// Sensitive configures per-source sensitivity classification used to keep
+	// sensitive source text out of external source maps. Nil disables filtering.
+	Sensitive *SensitiveConfig
+}
+
+// SensitiveConfig is the deterministic policy used to decide which sources
+// must not have their original contents embedded in a source map. The
+// classification never changes "sources", "mappings" or line numbers: only the
+// corresponding "sourcesContent" entry is replaced (with null or a marker).
+type SensitiveConfig struct {
+	// PathPatterns are the raw regular-expression source strings supplied by
+	// the user (or CLI flags), retained for the metafile report. PathRules are
+	// their compiled forms.
+	PathPatterns []string
+
+	// ContentPatterns are the raw content regular-expression source strings;
+	// ContentRules are their compiled forms.
+	ContentPatterns []string
+
+	// PathRules are Go regular expressions matched against the source URL as
+	// it appears in the source map "sources" array (including namespace prefix
+	// such as "virtual:secret-1").
+	PathRules []*regexp.Regexp
+
+	// ContentRules are Go regular expressions matched against the original
+	// source contents.
+	ContentRules []*regexp.Regexp
+
+	// BuiltinSecrets enables the high-confidence built-in secret patterns
+	// (cloud access keys, tokens and live API keys).
+	BuiltinSecrets bool
+
+	// Redaction selects the replacement for sensitive sourcesContent entries:
+	// "null" (the spec-compliant absence marker, the default) or "marker" which
+	// writes the configured Marker string as a JSON string.
+	Redaction string
+
+	// Marker is the replacement text used when Redaction is "marker".
+	Marker string
+}
+
+// RedactionAction returns the JSON action label recorded in the release report.
+func (s *SensitiveConfig) RedactionAction() string {
+	if s != nil && s.Redaction == "marker" {
+		return "sources-content-marker"
+	}
+	return "sources-content-null"
+}
+
 type Options struct {
 	ModuleTypeData js_ast.ModuleTypeData
 	Defines        *ProcessedDefines
@@ -404,6 +484,10 @@ type Options struct {
 	MangleProps    *regexp.Regexp
 	ReserveProps   *regexp.Regexp
 	CancelFlag     *CancelFlag
+
+	// Release is the optional bounded/recoverable publication policy. Nil means
+	// the classic direct write path.
+	Release *ReleaseConfig
 
 	// When mangling property names, call this function with a callback and do
 	// the property name mangling inside the callback. The callback takes an
